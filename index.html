@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Velocímetro de pileta</title>
+<style>
+  :root { --azul:#1565c0; --gris:#666; --fondo:#f4f6f8; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; margin: 0; background: var(--fondo); color: #222; }
+  header { background: var(--azul); color: #fff; padding: 12px 16px; }
+  header h1 { margin: 0; font-size: 1.2rem; }
+  #estado { font-size: .85rem; opacity: .9; margin-top: 4px; }
+  main { padding: 12px; max-width: 900px; margin: auto; }
+  section { background: #fff; border-radius: 10px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 3px #0002; }
+  h2 { font-size: 1rem; margin: 0 0 8px; }
+  button { font-size: 1rem; padding: 10px 14px; border-radius: 8px; border: 0; background: var(--azul); color: #fff; margin: 4px 4px 4px 0; }
+  button.sec { background: #e3e8ee; color: #222; }
+  button.peligro { background: #c62828; }
+  button:disabled { opacity: .4; }
+  table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+  td, th { padding: 6px 4px; border-bottom: 1px solid #eee; text-align: left; }
+  td button { padding: 6px 10px; font-size: .85rem; }
+  canvas { width: 100%; height: 320px; background: #fff; touch-action: pan-y; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin: 8px 0; }
+  .stat { background: var(--fondo); border-radius: 8px; padding: 8px; }
+  .stat b { display: block; font-size: 1.2rem; }
+  .stat span { font-size: .8rem; color: var(--gris); }
+  select { font-size: 1rem; padding: 6px; }
+  #aviso { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #222; color: #fff; padding: 10px 16px; border-radius: 8px; display: none; }
+  .barra { height: 6px; background: #e3e8ee; border-radius: 3px; overflow: hidden; margin-top: 6px; }
+  .barra div { height: 100%; width: 0; background: var(--azul); }
+  .nota { font-size: .8rem; color: var(--gris); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Velocímetro de pileta</h1>
+  <div id="estado">Desconectado</div>
+</header>
+<main>
+  <section>
+    <button id="bConectar">Conectar</button>
+    <button id="bArmar" disabled>Armar medición</button>
+    <button id="bLista" class="sec" disabled>Actualizar lista</button>
+    <div class="barra"><div id="progreso"></div></div>
+    <p class="nota" id="soporte"></p>
+  </section>
+
+  <section>
+    <h2>Mediciones en el equipo</h2>
+    <table><thead><tr><th>N.º</th><th>Pulsos</th><th>Distancia</th><th></th></tr></thead>
+      <tbody id="lista"><tr><td colspan="4" class="nota">Conectá el equipo para ver la lista.</td></tr></tbody></table>
+  </section>
+
+  <section>
+    <h2>Mediciones guardadas en este celular</h2>
+    <table><tbody id="locales"></tbody></table>
+  </section>
+
+  <section id="analisis" style="display:none">
+    <h2 id="titulo">Medición</h2>
+    <div class="stats" id="stats"></div>
+    <label>Eje X <select id="eje"><option value="d">Distancia (m)</option><option value="t">Tiempo (s)</option></select></label>
+    <label>Promedio <select id="prom"><option value="1">sin</option><option value="3">3 pulsos</option><option value="5" selected>5 pulsos</option><option value="10">10 pulsos</option><option value="20">20 pulsos</option></select></label>
+    <canvas id="grafico"></canvas>
+    <button id="bCSV">Exportar CSV</button>
+    <button id="bCompartir" class="sec">Compartir</button>
+  </section>
+</main>
+<div id="aviso"></div>
+
+<script>
+// ---------------- Configuracion ----------------
+const NUS      = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const NUS_RX   = '6e400002-b5a3-f393-e0a9-e50e24dcca9e'; // escribir al equipo
+const NUS_TX   = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'; // notificaciones del equipo
+const MIN_US = 100, REBOTE_REL = 0.30, PAUSA_US = 1e6;
+
+const $ = id => document.getElementById(id);
+let dispositivo = null, rx = null;
+let actual = null;           // medicion abierta {numero, marcas:Uint32Array, umPorPulso, fecha}
+
+function aviso(t) { const a = $('aviso'); a.textContent = t; a.style.display = 'block'; clearTimeout(a._t); a._t = setTimeout(() => a.style.display = 'none', 3000); }
+function estado(t) { $('estado').textContent = t; }
+function progreso(f) { $('progreso').style.width = Math.round(f * 100) + '%'; }
+
+if (!navigator.bluetooth) $('soporte').textContent = 'Este navegador no tiene Web Bluetooth. Usá Chrome en Android o en la PC.';
+
+// ---------------- Recepcion: texto + bloques binarios ----------------
+let buf = new Uint8Array(0);
+let binEsperado = 0, binDatos = null, binLlenos = 0;
+let pendiente = null;        // {fin: (linea)=>bool, lineas:[], resolve, reject, bin}
+
+function alRecibir(ev) {
+  const v = new Uint8Array(ev.target.value.buffer);
+  const nuevo = new Uint8Array(buf.length + v.length); nuevo.set(buf); nuevo.set(v, buf.length); buf = nuevo;
+  procesar();
+}
+
+function procesar() {
+  while (buf.length) {
+    if (binEsperado) {
+      const n = Math.min(binEsperado - binLlenos, buf.length);
+      binDatos.set(buf.subarray(0, n), binLlenos); binLlenos += n; buf = buf.slice(n);
+      progreso(binLlenos / binEsperado);
+      if (binLlenos === binEsperado) { binEsperado = 0; if (pendiente) pendiente.bin = binDatos; }
+      continue;
+    }
+    const i = buf.indexOf(10);
+    if (i < 0) return;
+    const linea = new TextDecoder().decode(buf.subarray(0, i)).replace(/\r$/, '');
+    buf = buf.slice(i + 1);
+    linea && alLinea(linea);
+  }
+}
+
+function alLinea(l) {
+  if (l.startsWith('#BIN ')) { const p = l.split(' '); binEsperado = +p[2]; binDatos = new Uint8Array(binEsperado); binLlenos = 0; return; }
+  if (l === '#ARMADO')   { estado('Armado: esperando el primer pulso'); return; }
+  if (l === '#MIDIENDO') { estado('Midiendo…'); return; }
+  if (l === '#CANCELADO'){ estado('Conectado'); aviso('Medición cancelada'); return; }
+  if (l.startsWith('#NUEVA')) { const p = l.split(' '); estado('Conectado'); aviso('Medición ' + p[1] + ' guardada'); setTimeout(listar, 300); return; }
+  if (pendiente) {
+    pendiente.lineas.push(l);
+    if (pendiente.fin(l)) { const p = pendiente; pendiente = null; p.resolve(p); }
+  }
+}
+
+async function enviar(cmd, fin, timeoutMs = 60000) {
+  if (!rx) throw new Error('desconectado');
+  while (pendiente) await new Promise(r => setTimeout(r, 50));
+  return new Promise(async (resolve, reject) => {
+    const t = setTimeout(() => { pendiente = null; reject(new Error('sin respuesta')); }, timeoutMs);
+    pendiente = { fin, lineas: [], resolve: v => { clearTimeout(t); resolve(v); }, reject };
+    await rx.writeValue(new TextEncoder().encode(cmd + '\n'));
+  });
+}
+
+// ---------------- Conexion ----------------
+$('bConectar').onclick = async () => {
+  try {
+    if (dispositivo && dispositivo.gatt.connected) { dispositivo.gatt.disconnect(); return; }
+    dispositivo = await navigator.bluetooth.requestDevice({ filters: [{ name: 'Velocimetro' }], optionalServices: [NUS] });
+    dispositivo.addEventListener('gattserverdisconnected', desconectado);
+    estado('Conectando…');
+    const srv = await (await dispositivo.gatt.connect()).getPrimaryService(NUS);
+    rx = await srv.getCharacteristic(NUS_RX);
+    const tx = await srv.getCharacteristic(NUS_TX);
+    tx.addEventListener('characteristicvaluechanged', alRecibir);
+    await tx.startNotifications();
+    $('bConectar').textContent = 'Desconectar';
+    ['bArmar', 'bLista'].forEach(b => $(b).disabled = false);
+    const r = await enviar('i', l => l.startsWith('#I'));
+    estado('Conectado · ' + r.lineas.pop().replace('#I ', ''));
+    listar();
+  } catch (e) { estado('Error: ' + e.message); }
+};
+
+function desconectado() {
+  rx = null; pendiente = null; binEsperado = 0; buf = new Uint8Array(0);
+  estado('Desconectado'); $('bConectar').textContent = 'Conectar';
+  ['bArmar', 'bLista'].forEach(b => $(b).disabled = true);
+}
+
+$('bArmar').onclick = () => rx && rx.writeValue(new TextEncoder().encode('a\n'));
+$('bLista').onclick = () => listar();
+
+// ---------------- Lista del equipo ----------------
+async function listar() {
+  try {
+    const r = await enviar('l', l => l === '#LEND' || l.startsWith('#ERR'));
+    const filas = r.lineas.filter(l => l.startsWith('#L ')).map(l => l.split(' ').slice(1).map(Number));
+    const tb = $('lista'); tb.innerHTML = '';
+    if (!filas.length) tb.innerHTML = '<tr><td colspan="4" class="nota">No hay mediciones guardadas.</td></tr>';
+    filas.sort((a, b) => b[0] - a[0]).forEach(([num, marcas]) => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td>${num}</td><td>${marcas - 1}</td><td>${((marcas - 1) * 0.0046).toFixed(1)} m</td><td></td>`;
+      const b1 = document.createElement('button'); b1.textContent = 'Bajar'; b1.onclick = () => bajar(num);
+      const b2 = document.createElement('button'); b2.textContent = 'Borrar'; b2.className = 'peligro';
+      b2.onclick = async () => { if (confirm('¿Borrar la medición ' + num + ' del equipo?')) { await enviar('x' + num, l => l.startsWith('#OK') || l.startsWith('#ERR')); listar(); } };
+      tr.lastChild.append(b1, b2); tb.append(tr);
+    });
+  } catch (e) { aviso('Error al listar: ' + e.message); }
+}
+
+async function bajar(num) {
+  try {
+    estado('Bajando medición ' + num + '…'); progreso(0);
+    const r = await enviar('b' + num, l => l === '#END' || l.startsWith('#ERR'), 120000);
+    if (!r.bin) throw new Error(r.lineas.pop());
+    const m = decodificar(r.bin);
+    m.fecha = new Date().toISOString();
+    guardarLocal(m);
+    abrir(m);
+    estado('Conectado'); aviso('Medición ' + num + ' bajada');
+  } catch (e) { estado('Conectado'); aviso('Error: ' + e.message); }
+}
+
+function decodificar(bytes) {
+  const dv = new DataView(bytes.buffer);
+  const magia = new TextDecoder().decode(bytes.subarray(0, 4));
+  if (magia !== 'VEL2') throw new Error('formato desconocido');
+  const numero = dv.getUint32(4, true), cant = dv.getUint32(8, true), umPorPulso = dv.getUint32(12, true);
+  const marcas = new Uint32Array(cant);
+  for (let i = 0; i < cant; i++) marcas[i] = dv.getUint32(16 + i * 4, true);
+  return { numero, marcas, umPorPulso };
+}
+
+// ---------------- Guardado en el celular ----------------
+const CLAVE = 'velocimetro_mediciones';
+function aBase64(b) { let s = ''; for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode.apply(null, b.subarray(i, i + 8192)); return btoa(s); }
+function leerLocales() { try { return JSON.parse(localStorage.getItem(CLAVE)) || []; } catch { return []; } }
+function guardarLocal(m) {
+  const l = leerLocales().filter(x => !(x.numero === m.numero && x.cant === m.marcas.length));
+  l.unshift({ numero: m.numero, umPorPulso: m.umPorPulso, fecha: m.fecha, cant: m.marcas.length,
+              datos: aBase64(new Uint8Array(m.marcas.buffer)) });
+  try { localStorage.setItem(CLAVE, JSON.stringify(l.slice(0, 60))); } catch { aviso('Memoria del navegador llena'); }
+  mostrarLocales();
+}
+function mostrarLocales() {
+  const tb = $('locales'); tb.innerHTML = '';
+  const l = leerLocales();
+  if (!l.length) { tb.innerHTML = '<tr><td class="nota">Todavía no bajaste ninguna.</td></tr>'; return; }
+  l.forEach((x, i) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>N.º ${x.numero}</td><td>${new Date(x.fecha).toLocaleString()}</td><td></td>`;
+    const b = document.createElement('button'); b.textContent = 'Ver'; b.className = 'sec';
+    b.onclick = () => {
+      const bin = Uint8Array.from(atob(x.datos), c => c.charCodeAt(0));
+      abrir({ numero: x.numero, umPorPulso: x.umPorPulso, fecha: x.fecha, marcas: new Uint32Array(bin.buffer) });
+    };
+    const d = document.createElement('button'); d.textContent = '✕'; d.className = 'sec';
+    d.onclick = () => { const l2 = leerLocales(); l2.splice(i, 1); localStorage.setItem(CLAVE, JSON.stringify(l2)); mostrarLocales(); };
+    tr.lastChild.append(b, d); tb.append(tr);
+  });
+}
+mostrarLocales();
+
+// ---------------- Analisis ----------------
+// Mismo filtro que el firmware: rebote absoluto (<100 us) y relativo (<30 % del anterior)
+function analizar(m) {
+  const mm = m.umPorPulso / 1000, mk = m.marcas, p = [];
+  if (mk.length < 2) return { p, mm, rebotes: 0, pausas: 0 };
+  let tRef = mk[0], tAnt = mk[0], perAnt = 0, rebotes = 0, pausas = 0;
+  for (let i = 1; i < mk.length; i++) {
+    const ticks = (mk[i] - tAnt) >>> 0;
+    if (ticks / 16 < MIN_US || (perAnt && ticks < perAnt * REBOTE_REL)) { rebotes++; continue; }
+    tAnt = mk[i]; perAnt = ticks;
+    const us = ticks / 16, pausa = us > PAUSA_US;
+    if (pausa) pausas++;
+    p.push({ n: p.length + 1, t: ((mk[i] - tRef) >>> 0) / 16e6, d: (p.length + 1) * mm / 1000,
+             per: us, v: pausa ? 0 : mm / us * 1000 });
+  }
+  return { p, mm, rebotes, pausas };
+}
+
+// Velocidad media real de una ventana de n pulsos: distancia / tiempo
+function suavizar(p, n, mm) {
+  if (n <= 1) return p.map(x => x.v);
+  const out = [];
+  for (let i = 0; i < p.length; i++) {
+    const a = Math.max(0, Math.min(i - (n >> 1), p.length - n)), b = Math.min(p.length, a + n);
+    let t = 0, pausa = false;
+    for (let j = a; j < b; j++) { t += p[j].per; if (p[j].per > PAUSA_US) pausa = true; }
+    out.push(pausa || !t ? 0 : ((b - a) * mm / 1000) / (t / 1e6));
+  }
+  return out;
+}
+
+function abrir(m) {
+  actual = m;
+  $('analisis').style.display = 'block';
+  $('titulo').textContent = 'Medición N.º ' + m.numero + (m.fecha ? ' · ' + new Date(m.fecha).toLocaleString() : '');
+  dibujar();
+  $('analisis').scrollIntoView({ behavior: 'smooth' });
+}
+
+function dibujar() {
+  if (!actual) return;
+  const a = analizar(actual), p = a.p;
+  const vs = suavizar(p, +$('prom').value, a.mm);
+  const dist = p.length ? p[p.length - 1].d : 0, tiempo = p.length ? p[p.length - 1].t : 0;
+  const vmax = Math.max(0, ...vs);
+  let t25 = '—';
+  const i25 = p.findIndex(x => x.d >= 25); if (i25 >= 0) t25 = p[i25].t.toFixed(2) + ' s';
+  $('stats').innerHTML = [
+    ['Distancia', dist.toFixed(2) + ' m'], ['Tiempo', tiempo.toFixed(2) + ' s'],
+    ['Vel. media', (tiempo ? dist / tiempo : 0).toFixed(2) + ' m/s'], ['Vel. máxima', vmax.toFixed(2) + ' m/s'],
+    ['Tiempo a 25 m', t25], ['Rebotes / pausas', a.rebotes + ' / ' + a.pausas]
+  ].map(([k, v]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join('');
+  grafico(p.map(x => $('eje').value === 'd' ? x.d : x.t), vs, $('eje').value === 'd' ? 'm' : 's');
+}
+
+function grafico(xs, ys, unidad) {
+  const c = $('grafico'), dpr = window.devicePixelRatio || 1;
+  c.width = c.clientWidth * dpr; c.height = c.clientHeight * dpr;
+  const g = c.getContext('2d'); g.scale(dpr, dpr);
+  const W = c.clientWidth, H = c.clientHeight, L = 44, R = 10, T = 10, B = 30;
+  g.clearRect(0, 0, W, H);
+  if (!xs.length) return;
+  const xMax = Math.max(...xs) || 1, yMax = Math.ceil(Math.max(...ys) * 2) / 2 || 1;
+  const X = x => L + (W - L - R) * x / xMax, Y = y => H - B - (H - T - B) * y / yMax;
+  g.strokeStyle = '#e3e8ee'; g.fillStyle = '#666'; g.font = '12px system-ui'; g.lineWidth = 1;
+  for (let y = 0; y <= yMax + 1e-9; y += yMax <= 2 ? 0.25 : 0.5) {
+    g.beginPath(); g.moveTo(L, Y(y)); g.lineTo(W - R, Y(y)); g.stroke(); g.fillText(y.toFixed(2), 4, Y(y) + 4);
+  }
+  const paso = xMax > 20 ? 5 : xMax > 8 ? 2 : xMax > 3 ? 1 : 0.5;
+  for (let x = 0; x <= xMax + 1e-9; x += paso) {
+    g.beginPath(); g.moveTo(X(x), T); g.lineTo(X(x), H - B); g.stroke(); g.fillText(x + ' ' + unidad, X(x) - 8, H - 10);
+  }
+  g.strokeStyle = '#1565c0'; g.lineWidth = 1.6; g.beginPath();
+  xs.forEach((x, i) => i ? g.lineTo(X(x), Y(ys[i])) : g.moveTo(X(x), Y(ys[i])));
+  g.stroke();
+  g.fillStyle = '#222'; g.fillText('m/s', L + 4, T + 12);
+}
+
+$('eje').onchange = dibujar; $('prom').onchange = dibujar; window.onresize = dibujar;
+
+// ---------------- Exportar ----------------
+function csv() {
+  const a = analizar(actual);
+  const vs = suavizar(a.p, +$('prom').value, a.mm);
+  let s = 'n,t_s,distancia_m,periodo_us,vel_m_s,vel_promediada_m_s\n';
+  a.p.forEach((x, i) => s += `${x.n},${x.t.toFixed(5)},${x.d.toFixed(4)},${x.per.toFixed(2)},${x.v.toFixed(4)},${vs[i].toFixed(4)}\n`);
+  return new File([s], `medicion_${actual.numero}.csv`, { type: 'text/csv' });
+}
+$('bCSV').onclick = () => {
+  const f = csv(), a = document.createElement('a');
+  a.href = URL.createObjectURL(f); a.download = f.name; a.click();
+};
+$('bCompartir').onclick = async () => {
+  const f = csv();
+  if (navigator.canShare && navigator.canShare({ files: [f] })) await navigator.share({ files: [f], title: f.name });
+  else aviso('Este navegador no permite compartir archivos; usá Exportar CSV');
+};
+</script>
+</body>
+</html>
