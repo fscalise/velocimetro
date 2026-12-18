@@ -125,9 +125,7 @@ let buf = new Uint8Array(0);
 let binEsperado = 0, binDatos = null, binLlenos = 0;
 let pendiente = null;        // {fin: (linea)=>bool, lineas:[], resolve, reject, bin}
 
-let ultimoDato = 0;           // para detectar una descarga trabada
 function alRecibir(ev) {
-  ultimoDato = Date.now();
   const v = new Uint8Array(ev.target.value.buffer);
   const nuevo = new Uint8Array(buf.length + v.length); nuevo.set(buf); nuevo.set(v, buf.length); buf = nuevo;
   procesar();
@@ -162,38 +160,13 @@ function alLinea(l) {
   }
 }
 
-// Escritura sin respuesta (la que espera el equipo): en Windows la escritura con
-// respuesta puede fallar con "GATT Error Unknown" mientras el equipo esta enviando.
-// Si falla, reintenta un par de veces.
-async function escribir(cmd) {
-  const datos = new TextEncoder().encode(cmd + '\n');
-  for (let i = 0; ; i++) {
-    try {
-      if (rx.writeValueWithoutResponse) await rx.writeValueWithoutResponse(datos);
-      else await rx.writeValue(datos);
-      return;
-    } catch (e) {
-      if (i >= 2 || !rx) throw e;
-      await new Promise(r => setTimeout(r, 300));
-    }
-  }
-}
-
-// silencioMs: si el equipo deja de mandar datos ese tiempo, se corta y se avisa
-async function enviar(cmd, fin, silencioMs = 8000) {
+async function enviar(cmd, fin, timeoutMs = 60000) {
   if (!rx) throw new Error('desconectado');
   while (pendiente) await new Promise(r => setTimeout(r, 50));
   return new Promise(async (resolve, reject) => {
-    ultimoDato = Date.now();
-    const t = setInterval(() => {
-      if (Date.now() - ultimoDato > silencioMs) {
-        clearInterval(t); pendiente = null; binEsperado = 0; buf = new Uint8Array(0);
-        reject(new Error('el equipo dejó de responder; probá de nuevo'));
-      }
-    }, 500);
-    pendiente = { fin, lineas: [], resolve: v => { clearInterval(t); resolve(v); }, reject };
-    try { await escribir(cmd); }
-    catch (e) { clearInterval(t); pendiente = null; reject(e); }
+    const t = setTimeout(() => { pendiente = null; reject(new Error('sin respuesta')); }, timeoutMs);
+    pendiente = { fin, lineas: [], resolve: v => { clearTimeout(t); resolve(v); }, reject };
+    await rx.writeValue(new TextEncoder().encode(cmd + '\n'));
   });
 }
 
@@ -223,7 +196,7 @@ function desconectado() {
   ['bArmar', 'bLista'].forEach(b => $(b).disabled = true);
 }
 
-$('bArmar').onclick = () => rx && escribir('a').catch(e => aviso('Error: ' + e.message));
+$('bArmar').onclick = () => rx && rx.writeValue(new TextEncoder().encode('a\n'));
 $('bLista').onclick = () => listar();
 
 // ---------------- Lista del equipo ----------------
@@ -247,14 +220,14 @@ async function listar() {
 async function bajar(num) {
   try {
     estado('Bajando medición ' + num + '…'); progreso(0);
-    const r = await enviar('b' + num, l => l === '#END' || l.startsWith('#ERR'));
+    const r = await enviar('b' + num, l => l === '#END' || l.startsWith('#ERR'), 120000);
     if (!r.bin) throw new Error(r.lineas.pop());
     const m = decodificar(r.bin);
     m.fecha = new Date().toISOString();
     guardarLocal(m);
     abrir(m);
     estado('Conectado'); aviso('Medición ' + num + ' bajada');
-  } catch (e) { estado('Conectado'); progreso(0); aviso('Error: ' + e.message); }
+  } catch (e) { estado('Conectado'); aviso('Error: ' + e.message); }
 }
 
 function decodificar(bytes) {
